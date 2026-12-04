@@ -19,17 +19,47 @@ interface ParsedGoogleError {
 	message: string;
 }
 
+interface GoogleErrorBody {
+	error?: {
+		message?: string;
+		errors?: { reason?: string; message?: string }[];
+		details?: { reason?: string }[];
+	};
+}
+
 function parseGoogleError(body: string): ParsedGoogleError {
-	let errorData: { error?: { errors?: { reason?: string; message?: string }[] } } = {};
+	let errorData: GoogleErrorBody = {};
 	try {
-		errorData = JSON.parse(body) as typeof errorData;
+		errorData = JSON.parse(body) as GoogleErrorBody;
 	} catch {
 		// Non-JSON error response
 	}
 
-	const reason = errorData.error?.errors?.[0]?.reason;
-	const message = errorData.error?.errors?.[0]?.message ?? body;
+	// Legacy shape: error.errors[]; newer shape: error.details[].reason (e.g. SERVICE_DISABLED)
+	const reason =
+		errorData.error?.errors?.[0]?.reason ??
+		errorData.error?.details?.find(detail => !!detail.reason)?.reason;
+	const message = errorData.error?.errors?.[0]?.message ?? errorData.error?.message ?? body;
 	return { reason, message };
+}
+
+/** Actionable hint for 403 responses that are configuration problems, not rate limits. */
+function getForbiddenHint(reason: string | undefined, message: string): string {
+	const text = message.toLowerCase();
+	if (
+		reason === 'insufficientPermissions' ||
+		reason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' ||
+		text.includes('insufficient authentication scopes')
+	) {
+		return 'The Google token has no Drive access. Re-authenticate and keep the Drive permission checked on the Google consent screen.';
+	}
+	if (reason === 'accessNotConfigured' || reason === 'SERVICE_DISABLED' || text.includes('has not been used in project')) {
+		return 'The Google Drive API is disabled for the Google Cloud project that owns your OAuth client. Enable it in Google Cloud Console and retry.';
+	}
+	if (reason === 'appNotAuthorizedToFile' || reason === 'forbidden') {
+		return 'The plugin can only access files it created (drive.file scope). Pick a folder created by this plugin or create a new one.';
+	}
+	return '';
 }
 
 function parseModifiedTime(value: string): number {
@@ -811,7 +841,12 @@ export class DriveClient {
 			throw new StorageQuotaError();
 		}
 
-		throw new DriveClientError(`Google Drive API error (${status}): ${message}`, status, reason);
+		const hint = status === 403 ? getForbiddenHint(reason, message) : '';
+		throw new DriveClientError(
+			`Google Drive API error (${status}): ${message}${hint ? ` ${hint}` : ''}`,
+			status,
+			reason
+		);
 	}
 }
 

@@ -10,6 +10,34 @@ interface SnapshotPayload {
 }
 
 const SNAPSHOT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// File names are capped at 255 bytes on NTFS/ext4; keep well below that.
+const MAX_SNAPSHOT_FILE_STEM_LENGTH = 200;
+const TRUNCATED_STEM_PREFIX_LENGTH = 100;
+
+/** Two independent 32-bit FNV-1a hashes → 16 hex chars, synchronous and deterministic. */
+function hashPath(value: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x01000193;
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+		h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+	}
+	return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+/**
+ * Percent-encoding multiplies non-ASCII names (Cyrillic is ~6x), so a long
+ * note title can exceed the file-name limit and fail with ENOENT on write.
+ * Short names keep the legacy encoded form; long ones become prefix + hash.
+ */
+function snapshotFileName(normalizedPath: string): string {
+	const encoded = encodeURIComponent(normalizedPath);
+	if (encoded.length <= MAX_SNAPSHOT_FILE_STEM_LENGTH) {
+		return `${encoded}.json`;
+	}
+	return `${encoded.slice(0, TRUNCATED_STEM_PREFIX_LENGTH)}~${hashPath(normalizedPath)}.json`;
+}
 
 interface CompressionGlobals {
 	CompressionStream?: new (format: 'gzip') => TransformStream<Uint8Array, Uint8Array>;
@@ -124,7 +152,7 @@ export class SnapshotManager {
 		try {
 			const raw = await this.plugin.app.vault.adapter.read(snapshotPath);
 			const parsed = JSON.parse(raw) as unknown;
-			if (!isSnapshotPayload(parsed)) {
+			if (!isSnapshotPayload(parsed) || normalizePath(parsed.path) !== normalizedPath) {
 				return null;
 			}
 
@@ -229,7 +257,7 @@ export class SnapshotManager {
 	}
 
 	private snapshotPathFor(path: string): string {
-		return normalizePath(`${this.snapshotsDir}/${encodeURIComponent(normalizePath(path))}.json`);
+		return normalizePath(`${this.snapshotsDir}/${snapshotFileName(normalizePath(path))}`);
 	}
 
 	private async ensureSnapshotsDir(): Promise<void> {

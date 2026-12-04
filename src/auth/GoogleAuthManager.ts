@@ -7,8 +7,9 @@ const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v2/userinfo';
 
 // Required scope: access only files created by this plugin
+const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const SCOPE = [
-	'https://www.googleapis.com/auth/drive.file',
+	DRIVE_FILE_SCOPE,
 	'https://www.googleapis.com/auth/userinfo.email',
 ].join(' ');
 
@@ -145,9 +146,11 @@ export class GoogleAuthManager {
 			throw new AuthError(this.describeTokenEndpointError('Token refresh', response, oauthError));
 		}
 
+		const data = response.json as TokenResponse;
+		// Validate before persisting so a token without Drive access is never saved.
+		this.assertDriveScopeGranted(data);
 		this.plugin.settings.refreshToken = normalizedToken;
 		this.plugin.settings.needsReauthentication = false;
-		const data = response.json as TokenResponse;
 		await this.storeTokens(data);
 		await this.fetchAndStoreEmail();
 		this.plugin.refreshSettingTab();
@@ -262,6 +265,7 @@ export class GoogleAuthManager {
 		}
 
 		const data = response.json as TokenResponse;
+		this.assertDriveScopeGranted(data);
 		await this.storeTokens(data);
 		await this.fetchAndStoreEmail();
 	}
@@ -304,7 +308,36 @@ export class GoogleAuthManager {
 		}
 
 		const data = response.json as TokenResponse;
+		try {
+			this.assertDriveScopeGranted(data);
+		} catch (err) {
+			// The stored refresh token can never reach Drive: force a fresh consent.
+			this.accessToken = '';
+			this.plugin.settings.refreshToken = '';
+			this.plugin.settings.tokenExpiry = 0;
+			this.plugin.settings.needsReauthentication = true;
+			await this.plugin.saveSettings();
+			this.plugin.refreshSettingTab();
+			this.showReauthenticateNotice();
+			throw err;
+		}
 		await this.storeTokens(data);
+	}
+
+	/**
+	 * Google lets users untick individual permissions on the consent screen, and a
+	 * refresh token can come from a different OAuth client or scope set. Either way
+	 * every Drive call then fails with 403, so fail early with a clear message.
+	 * Responses without a `scope` field are accepted (nothing to validate).
+	 */
+	private assertDriveScopeGranted(data: TokenResponse): void {
+		if (!data.scope) return;
+		if (data.scope.split(/\s+/).includes(DRIVE_FILE_SCOPE)) return;
+		throw new AuthError(
+			'Google did not grant Drive access to this token. ' +
+			'Re-authenticate and keep the "See, edit, create, and delete only the specific Google Drive files" permission checked, ' +
+			'or paste a refresh token issued for this OAuth client with the drive.file scope.'
+		);
 	}
 
 	private async requestRefreshGrantWithRetry(refreshToken: string): Promise<Awaited<ReturnType<typeof requestUrl>>> {
@@ -630,6 +663,7 @@ interface TokenResponse {
 	access_token: string;
 	refresh_token?: string;
 	expires_in?: number;
+	scope?: string;
 	token_type: string;
 }
 
