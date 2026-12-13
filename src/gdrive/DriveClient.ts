@@ -788,6 +788,7 @@ export class DriveClient {
 				'Content-Type': mimeType,
 			},
 			body: content,
+			throw: false,
 		});
 
 		this.assertOk(uploadResponse.status, uploadResponse.text);
@@ -804,7 +805,9 @@ export class DriveClient {
 
 		for (;;) {
 			await this.rateLimiter.waitForTurn();
-			const response = await requestUrl(buildRequest(token));
+			// throw:false so HTTP errors reach assertOk/retry logic with Google's error body
+			// instead of surfacing as an opaque "Request failed, status N".
+			const response = await requestUrl({ ...buildRequest(token), throw: false });
 			this.rateLimiter.recordRequest();
 			const retryReason =
 				response.status === 403 || response.status === 429
