@@ -3,6 +3,8 @@ import type GDriveSyncPlugin from '../main';
 import { DriveClientError, type DriveFileWithPath } from '../gdrive/DriveClient';
 import type { DriveFileMetadata } from '../types';
 import { computeContentHash } from '../utils/checksums';
+import { md5Hex } from '../utils/md5';
+import { runWithConcurrencyLimit } from '../utils/concurrency';
 import { isExcluded } from '../sync/exclusions';
 import { canonicalPathForGeneratedVariant } from '../sync/generatedArtifacts';
 import { ProgressModal } from './ProgressModal';
@@ -18,6 +20,8 @@ interface LocalScanFile {
 	size: number;
 	modified: number;
 	hash: string;
+	/** MD5 of the content; comparable with Google Drive's md5Checksum without downloading. */
+	md5: string;
 }
 
 interface RemoteScanFile {
@@ -26,6 +30,16 @@ interface RemoteScanFile {
 	mimeType: string;
 	size: number;
 	modified: number;
+	/** SHA-256 of the downloaded content; only filled when Drive reports no md5Checksum. */
+	hash: string;
+	/** md5Checksum reported by Google Drive metadata (absent for Google Docs and similar). */
+	md5: string;
+}
+
+/** Same content on both sides: no transfer needed, only a sync record. */
+interface IdenticalFile {
+	path: string;
+	fileId: string;
 	hash: string;
 }
 
@@ -44,6 +58,7 @@ interface InitialSyncPlan {
 	uploads: LocalScanFile[];
 	downloads: RemoteScanFile[];
 	conflicts: InitialConflictItem[];
+	identical: IdenticalFile[];
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -95,6 +110,10 @@ function parseRemoteModifiedTime(value: string): number {
 	return Number.isFinite(parsed) ? parsed : 0;
 }
 
+const SCAN_CONCURRENCY = 4;
+const SYNC_DB_CHECKPOINT_EVERY = 25;
+const PROGRESS_UPDATE_EVERY = 20;
+
 function isJsonLikePath(path: string): boolean {
 	const lower = normalizePath(path).toLowerCase();
 	return lower.endsWith('.json') || lower.endsWith('.canvas');
@@ -125,6 +144,8 @@ export class SetupWizard extends Modal {
 
 	private initialPlan: InitialSyncPlan | null = null;
 	private planningInProgress = false;
+	private planningStatus = 'Scanning local and remote files. This may take a moment.';
+	private planningStatusEl: HTMLElement | null = null;
 	private planningError = '';
 	private initialSyncInProgress = false;
 	private initialSyncProgress = '';
@@ -542,7 +563,7 @@ export class SetupWizard extends Modal {
 			const loading = this.contentEl.createDiv({ cls: 'gdrive-sync-loading' });
 			const loadingIcon = loading.createSpan({ cls: 'gdrive-sync-loading-icon gdrive-sync-spin' });
 			setIcon(loadingIcon, 'refresh-cw');
-			loading.createSpan({ text: 'Scanning local and remote files. This may take a moment.' });
+			this.planningStatusEl = loading.createSpan({ text: this.planningStatus });
 			return;
 		}
 
@@ -799,6 +820,7 @@ export class SetupWizard extends Modal {
 	}
 
 	private async persistSelectedFolder(folderId: string, folderName: string): Promise<void> {
+		const folderChanged = this.plugin.settings.gDriveFolderId !== folderId;
 		this.selectedFolderId = folderId;
 		this.selectedFolderName = folderName;
 		this.newFolderName = folderName;
@@ -807,7 +829,11 @@ export class SetupWizard extends Modal {
 		this.plugin.settings.gDriveFolderName = folderName;
 		this.plugin.settings.setupComplete = false;
 		this.plugin.settings.lastSyncPageToken = '';
-		await this.resetSyncDatabase();
+		// Choosing the same folder again (for example after an interrupted initial sync)
+		// keeps the records of files that were already transferred.
+		if (folderChanged) {
+			await this.resetSyncDatabase();
+		}
 		await this.plugin.saveSettings();
 		this.plugin.refreshSettingTab();
 	}
@@ -880,11 +906,13 @@ export class SetupWizard extends Modal {
 		this.planningInProgress = true;
 		this.planningError = '';
 		this.initialPlan = null;
+		this.setPlanningStatus('Scanning local files...');
 		this.renderStep();
 
 		try {
 			const localFiles = await this.scanLocalFiles();
 			const localPaths = new Set<string>(localFiles.keys());
+			this.setPlanningStatus(`Scanned ${localFiles.size} local files. Listing Google Drive folder...`);
 			const remoteWithPaths = await this.plugin.driveClient.listAllFilesRecursiveWithPaths(
 				this.selectedFolderId || this.plugin.settings.gDriveFolderId
 			);
@@ -898,6 +926,7 @@ export class SetupWizard extends Modal {
 			const uploads: LocalScanFile[] = [];
 			const downloads: RemoteScanFile[] = [];
 			const conflicts: InitialConflictItem[] = [];
+			const identical: IdenticalFile[] = [];
 
 			for (const [path, localFile] of localFiles.entries()) {
 				const remoteFile = remoteFiles.get(path);
@@ -905,7 +934,8 @@ export class SetupWizard extends Modal {
 					uploads.push(localFile);
 					continue;
 				}
-				if (remoteFile.hash && remoteFile.hash === localFile.hash) {
+				if (this.hasSameContent(localFile, remoteFile)) {
+					identical.push({ path, fileId: remoteFile.fileId, hash: localFile.hash });
 					continue;
 				}
 
@@ -929,12 +959,79 @@ export class SetupWizard extends Modal {
 				uploads: uploads.sort((a, b) => a.path.localeCompare(b.path)),
 				downloads: downloads.sort((a, b) => a.path.localeCompare(b.path)),
 				conflicts: conflicts.sort((a, b) => a.path.localeCompare(b.path)),
+				identical,
 			};
+			this.pruneStaleSyncRecords(new Set(Array.from(remoteFiles.values(), file => file.fileId)));
 		} catch (err) {
 			this.planningError = `Failed to prepare initial sync plan: ${err instanceof Error ? err.message : String(err)}`;
 		} finally {
 			this.planningInProgress = false;
 			this.renderStep();
+		}
+	}
+
+	private unsavedSyncRecordOps = 0;
+
+	/** Persists the sync database every few operations so an interrupted run does not lose its progress. */
+	private async checkpointSyncDb(): Promise<void> {
+		this.unsavedSyncRecordOps += 1;
+		if (this.unsavedSyncRecordOps >= SYNC_DB_CHECKPOINT_EVERY) {
+			this.unsavedSyncRecordOps = 0;
+			await this.plugin.syncManager.syncDb.save();
+		}
+	}
+
+	private async recordIdenticalFiles(identical: IdenticalFile[]): Promise<void> {
+		const syncDb = this.plugin.syncManager.syncDb;
+		for (const file of identical) {
+			const existing = syncDb.getRecord(file.path);
+			if (existing && existing.gDriveFileId === file.fileId && existing.localHash === file.hash) {
+				continue;
+			}
+			syncDb.setRecord(file.path, {
+				gDriveFileId: file.fileId,
+				localPath: file.path,
+				localHash: file.hash,
+				remoteHash: file.hash,
+				lastSyncedTimestamp: Date.now(),
+				status: 'synced',
+			});
+		}
+
+		// Markdown snapshots are the base for later three-way merges.
+		const markdown = identical.filter(file => file.path.toLowerCase().endsWith('.md'));
+		await runWithConcurrencyLimit(markdown, SCAN_CONCURRENCY, async file => {
+			if (await this.plugin.app.vault.adapter.exists(file.path)) {
+				await this.saveMarkdownSnapshot(file.path, await this.plugin.app.vault.adapter.readBinary(file.path));
+			}
+		});
+		await syncDb.save();
+	}
+
+	/** Updates the scan status line in place, without re-rendering the whole step. */
+	private setPlanningStatus(text: string): void {
+		this.planningStatus = text;
+		this.planningStatusEl?.setText(text);
+	}
+
+	/** Compare by MD5 when Drive reports one (no download needed); otherwise by the downloaded SHA-256. */
+	private hasSameContent(local: LocalScanFile, remote: RemoteScanFile): boolean {
+		if (remote.md5) {
+			return remote.md5 === local.md5;
+		}
+		return remote.hash !== '' && remote.hash === local.hash;
+	}
+
+	/**
+	 * Records left by an interrupted run stay valid for the same folder. Drop only those
+	 * pointing at Drive files that no longer exist in it.
+	 */
+	private pruneStaleSyncRecords(remoteFileIds: Set<string>): void {
+		const syncDb = this.plugin.syncManager.syncDb;
+		for (const record of syncDb.getAllRecords()) {
+			if (!remoteFileIds.has(record.gDriveFileId)) {
+				syncDb.deleteRecord(record.localPath);
+			}
 		}
 	}
 
@@ -956,7 +1053,7 @@ export class SetupWizard extends Modal {
 			}
 
 			const syncDb = this.plugin.syncManager.syncDb;
-			syncDb.reset();
+			this.unsavedSyncRecordOps = 0;
 			const totalOperations = plan.downloads.length + plan.conflicts.length + plan.uploads.length;
 			let completedOperations = 0;
 			progressModal = new ProgressModal(this.app, {
@@ -967,6 +1064,10 @@ export class SetupWizard extends Modal {
 			progressModal.updateProgress(0, 'Preparing initial sync...');
 
 			await this.plugin.syncManager.runWithLocalChangeSuppressed(async () => {
+				this.initialSyncProgress = `Recording ${plan.identical.length} files that are already identical...`;
+				this.renderStep();
+				await this.recordIdenticalFiles(plan.identical);
+
 				this.initialSyncProgress = `Downloading ${plan.downloads.length} remote files...`;
 				this.renderStep();
 				for (const remoteFile of plan.downloads) {
@@ -975,6 +1076,7 @@ export class SetupWizard extends Modal {
 					}
 					await this.applyRemoteFile(remoteFile.path, remoteFile);
 					completedOperations += 1;
+					await this.checkpointSyncDb();
 					progressModal?.updateProgress(completedOperations, remoteFile.path);
 				}
 
@@ -987,6 +1089,7 @@ export class SetupWizard extends Modal {
 					if (conflict.action === 'keep-remote') {
 						await this.applyRemoteFile(conflict.path, conflict.remote);
 						completedOperations += 1;
+						await this.checkpointSyncDb();
 						progressModal?.updateProgress(completedOperations, conflict.path);
 						continue;
 					}
@@ -996,6 +1099,7 @@ export class SetupWizard extends Modal {
 					if (action === 'keep-both') {
 						await this.applyKeepBoth(conflict, folderId);
 						completedOperations += 1;
+						await this.checkpointSyncDb();
 						progressModal?.updateProgress(completedOperations, conflict.path);
 						continue;
 					}
@@ -1003,6 +1107,7 @@ export class SetupWizard extends Modal {
 					if (action === 'custom-merge' && conflict.mergedText !== undefined) {
 						await this.applyMergedText(conflict.path, conflict.remote, conflict.mergedText);
 						completedOperations += 1;
+						await this.checkpointSyncDb();
 						progressModal?.updateProgress(completedOperations, conflict.path);
 						continue;
 					}
@@ -1010,12 +1115,14 @@ export class SetupWizard extends Modal {
 					if (action === 'merge-markers') {
 						await this.applyConflictWithMarkers(conflict.path, conflict.remote);
 						completedOperations += 1;
+						await this.checkpointSyncDb();
 						progressModal?.updateProgress(completedOperations, conflict.path);
 						continue;
 					}
 
 					await this.applyLocalFile(conflict.path, conflict.remote.fileId, conflict.remote.mimeType);
 					completedOperations += 1;
+					await this.checkpointSyncDb();
 					progressModal?.updateProgress(completedOperations, conflict.path);
 				}
 
@@ -1027,6 +1134,7 @@ export class SetupWizard extends Modal {
 					}
 					await this.uploadLocalFile(localFile.path, folderId);
 					completedOperations += 1;
+					await this.checkpointSyncDb();
 					progressModal?.updateProgress(completedOperations, localFile.path);
 				}
 
@@ -1048,6 +1156,12 @@ export class SetupWizard extends Modal {
 		} catch (err) {
 			new Notice(`Initial sync failed: ${err instanceof Error ? err.message : String(err)}`, 12000);
 		} finally {
+			// Keep what was transferred: a retry then recognizes these files as already synced.
+			try {
+				await this.plugin.syncManager.syncDb.save();
+			} catch {
+				// Saving is best effort here; the original error is already reported.
+			}
 			progressModal?.finish();
 			this.initialSyncInProgress = false;
 			this.initialSyncProgress = '';
@@ -1259,25 +1373,25 @@ export class SetupWizard extends Modal {
 
 	private async scanLocalFiles(): Promise<Map<string, LocalScanFile>> {
 		const localFiles = new Map<string, LocalScanFile>();
-		const paths = await this.collectAllLocalPaths();
-		for (const path of paths) {
-			if (this.isGeneratedArtifactPath(path)) {
-				continue;
-			}
+		const paths = (await this.collectAllLocalPaths()).filter(path => !this.isGeneratedArtifactPath(path));
+		let processed = 0;
+		await runWithConcurrencyLimit(paths, SCAN_CONCURRENCY, async path => {
 			const stat = await this.plugin.app.vault.adapter.stat(path);
-			if (this.isPathExcluded(path, stat?.size)) {
-				continue;
+			if (!this.isPathExcluded(path, stat?.size)) {
+				const content = await this.plugin.app.vault.adapter.readBinary(path);
+				localFiles.set(path, {
+					path,
+					size: stat?.size ?? content.byteLength,
+					modified: stat?.mtime ?? Date.now(),
+					hash: await computeContentHash(content),
+					md5: md5Hex(content),
+				});
 			}
-
-			const content = await this.plugin.app.vault.adapter.readBinary(path);
-			const hash = await computeContentHash(content);
-			localFiles.set(path, {
-				path,
-				size: stat?.size ?? content.byteLength,
-				modified: stat?.mtime ?? Date.now(),
-				hash,
-			});
-		}
+			processed += 1;
+			if (processed % PROGRESS_UPDATE_EVERY === 0 || processed === paths.length) {
+				this.setPlanningStatus(`Scanning local files: ${processed} of ${paths.length}`);
+			}
+		});
 		return localFiles;
 	}
 
@@ -1335,8 +1449,13 @@ export class SetupWizard extends Modal {
 		localPaths: Set<string>
 	): Promise<Map<string, RemoteScanFile>> {
 		const remoteFiles = new Map<string, RemoteScanFile>();
+		let examined = 0;
 
 		for (const item of remoteWithPaths) {
+			examined += 1;
+			if (examined % PROGRESS_UPDATE_EVERY === 0 || examined === remoteWithPaths.length) {
+				this.setPlanningStatus(`Comparing with Google Drive: ${examined} of ${remoteWithPaths.length}`);
+			}
 			const rawPath = normalizePath(item.path);
 			const canonicalPath = canonicalPathForGeneratedVariant(rawPath);
 			if (canonicalPath && remotePaths.has(canonicalPath)) {
@@ -1351,8 +1470,11 @@ export class SetupWizard extends Modal {
 				continue;
 			}
 
+			// Drive reports an MD5 for every binary file, so a download is only the fallback
+			// for types without one (for example Google Docs).
+			const md5 = (item.file.md5Checksum ?? '').toLowerCase();
 			let hash = '';
-			if (localPaths.has(path)) {
+			if (!md5 && localPaths.has(path)) {
 				const content = await this.plugin.driveClient.downloadFile(item.file.id);
 				hash = await computeContentHash(content);
 			}
@@ -1364,6 +1486,7 @@ export class SetupWizard extends Modal {
 				size,
 				modified: parseRemoteModifiedTime(item.file.modifiedTime),
 				hash,
+				md5,
 			};
 
 			const existing = remoteFiles.get(path);

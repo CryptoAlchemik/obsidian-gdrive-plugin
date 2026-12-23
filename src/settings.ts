@@ -146,6 +146,7 @@ export interface GDrivePluginSettings {
 	lastSyncPageToken: string;     // GDrive Changes API incremental token
 	deviceId: string;              // UUID generated on first run, identifies this device
 	pendingOAuthState: string;     // mobile OAuth callback CSRF state
+	vaultFingerprint: string;      // vault this data belongs to; a mismatch means the plugin folder was copied
 }
 
 export const DEFAULT_SETTINGS: GDrivePluginSettings = {
@@ -194,6 +195,7 @@ export const DEFAULT_SETTINGS: GDrivePluginSettings = {
 	syncPaused: false,
 	lastSyncPageToken: '',
 	deviceId: '',
+	vaultFingerprint: '',
 	pendingOAuthState: '',
 };
 

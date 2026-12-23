@@ -24,6 +24,7 @@ import { SyncStatusBar, type SyncStatusSnapshot } from './ui/SyncStatusBar';
 import { SyncStatusModal } from './ui/SyncStatusModal';
 import { VersionHistoryModal } from './ui/VersionHistoryModal';
 import { generateDeviceId } from './utils/deviceId';
+import { getVaultFingerprint } from './utils/vaultIdentity';
 
 interface LegacySelectiveSyncSettings {
 	syncAudio?: boolean;
@@ -114,6 +115,7 @@ export default class GDriveSyncPlugin extends Plugin {
 		this.statusBar = new SyncStatusBar(this);
 		this.syncManager = new SyncManager(this, this.driveClient, this.statusBar);
 		await this.syncManager.initialize();
+		await this.resetStateCopiedFromAnotherVault();
 
 		this.registerView(ACTIVITY_LOG_VIEW_TYPE, (leaf) => new ActivityLogView(leaf, this));
 
@@ -286,6 +288,37 @@ export default class GDriveSyncPlugin extends Plugin {
 					});
 			});
 		}));
+	}
+
+	/**
+	 * Copying the plugin folder into another vault is a handy way to reuse the Google login,
+	 * but it also copies this device's sync state: device id, sync database, queue and the
+	 * Drive folder of the other vault. Keep the account, drop everything vault-specific.
+	 */
+	private async resetStateCopiedFromAnotherVault(): Promise<void> {
+		const current = getVaultFingerprint(this.app);
+		if (!this.settings.vaultFingerprint) {
+			this.settings.vaultFingerprint = current;
+			await this.saveSettings();
+			return;
+		}
+		if (this.settings.vaultFingerprint === current) {
+			return;
+		}
+
+		await this.syncManager.resetSyncStateArtifacts();
+		await this.syncManager.clearActivityLogEntries('all');
+		this.settings.deviceId = generateDeviceId();
+		this.settings.gDriveFolderId = '';
+		this.settings.gDriveFolderName = '';
+		this.settings.lastSyncPageToken = '';
+		this.settings.setupComplete = false;
+		this.settings.vaultFingerprint = current;
+		await this.saveSettings();
+		new Notice(
+			'Plugin data was copied from another vault. Sync state was reset. Choose a folder for this vault.',
+			15000
+		);
 	}
 
 	async loadSettings() {

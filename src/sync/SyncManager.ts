@@ -5,6 +5,7 @@ import { ChangeTracker } from '../gdrive/ChangeTracker';
 import type GDriveSyncPlugin from '../main';
 import type { ActivityAction, ActivityLogEntry, DriveFileMetadata, SyncQueueEntry } from '../types';
 import { computeContentHash } from '../utils/checksums';
+import { md5Hex } from '../utils/md5';
 import { runWithConcurrencyLimit } from '../utils/concurrency';
 import { debounceTrailing, type DebouncedFn } from '../utils/debounce';
 import { isOnline } from '../utils/network';
@@ -413,6 +414,19 @@ class SyncCancelledError extends Error {
 }
 
 const TRANSFER_CONCURRENCY = 3;
+
+interface PreviewLocalHash {
+	sha: string;
+	md5: string;
+}
+
+interface PreviewRemoteHash {
+	/** Drive md5Checksum; empty for types without one. */
+	md5: string;
+	/** SHA-256 of the downloaded content; only set when md5 is empty. */
+	sha: string;
+	modified: number;
+}
 
 export class SyncManager {
 	private static readonly FILE_OPEN_REFRESH_COOLDOWN_MS = 1500;
@@ -941,18 +955,22 @@ export class SyncManager {
 		]);
 
 		for (const path of allPaths) {
-			const localHash = localByPath.get(path);
-			const remoteHash = remoteByPath.get(path);
+			const local = localByPath.get(path);
+			const remote = remoteByPath.get(path);
 
-			if (localHash && !remoteHash) {
+			if (local && !remote) {
 				uploads += 1;
 				continue;
 			}
-			if (!localHash && remoteHash) {
+			if (!local && remote) {
 				downloads += 1;
 				continue;
 			}
-			if (!localHash || !remoteHash || localHash === remoteHash) {
+			if (!local || !remote) {
+				continue;
+			}
+			// Same algorithm on both sides: MD5 when Drive reports one, otherwise SHA-256.
+			if (remote.md5 ? remote.md5 === local.md5 : remote.sha === local.sha) {
 				continue;
 			}
 
@@ -962,8 +980,10 @@ export class SyncManager {
 				continue;
 			}
 
-			const localChanged = record.localHash !== localHash;
-			const remoteChanged = record.remoteHash !== remoteHash;
+			const localChanged = record.localHash !== local.sha;
+			// Records hold SHA-256 and Drive exposes no per-file change marker here,
+			// so a remote edit after the last sync counts as a remote change.
+			const remoteChanged = remote.modified > record.lastSyncedTimestamp;
 			if (localChanged && remoteChanged) {
 				conflicts += 1;
 			} else if (localChanged) {
@@ -2772,8 +2792,8 @@ export class SyncManager {
 		return [...discoveredFiles].sort((a, b) => a.localeCompare(b));
 	}
 
-	private async collectLocalHashesForPreview(): Promise<Map<string, string>> {
-		const localByPath = new Map<string, string>();
+	private async collectLocalHashesForPreview(): Promise<Map<string, PreviewLocalHash>> {
+		const localByPath = new Map<string, PreviewLocalHash>();
 		const localPaths = await this.collectAllLocalPaths();
 
 		await runWithConcurrencyLimit(localPaths, TRANSFER_CONCURRENCY, async path => {
@@ -2788,15 +2808,14 @@ export class SyncManager {
 				return;
 			}
 			const content = await this.plugin.app.vault.adapter.readBinary(path);
-			const hash = await computeContentHash(content);
-			localByPath.set(path, hash);
+			localByPath.set(path, { sha: await computeContentHash(content), md5: md5Hex(content) });
 		});
 
 		return localByPath;
 	}
 
-	private async collectRemoteHashesForPreview(): Promise<Map<string, string>> {
-		const remoteByPath = new Map<string, string>();
+	private async collectRemoteHashesForPreview(): Promise<Map<string, PreviewRemoteHash>> {
+		const remoteByPath = new Map<string, PreviewRemoteHash>();
 		const remoteFiles: DriveFileWithPath[] = await this.driveClient.listAllFilesRecursiveWithPaths(this.plugin.settings.gDriveFolderId);
 
 		for (const remote of remoteFiles) {
@@ -2811,14 +2830,16 @@ export class SyncManager {
 			)) {
 				continue;
 			}
+			const modified = Date.parse(remote.file.modifiedTime);
+			const modifiedAt = Number.isFinite(modified) ? modified : 0;
 			if (remote.file.md5Checksum) {
-				remoteByPath.set(normalizedPath, remote.file.md5Checksum);
+				remoteByPath.set(normalizedPath, { md5: remote.file.md5Checksum.toLowerCase(), sha: '', modified: modifiedAt });
 				continue;
 			}
 
 			// Fallback for file types without md5Checksum from metadata.
 			const content = await this.driveClient.downloadFile(remote.file.id);
-			remoteByPath.set(normalizedPath, await computeContentHash(content));
+			remoteByPath.set(normalizedPath, { md5: '', sha: await computeContentHash(content), modified: modifiedAt });
 		}
 
 		return remoteByPath;
