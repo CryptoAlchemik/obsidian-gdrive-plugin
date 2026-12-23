@@ -1,6 +1,13 @@
 import { App, Modal, Setting } from 'obsidian';
+import { DiffMergeModal } from './DiffMergeModal';
 
-export type ConflictModalChoice = 'local-wins' | 'remote-wins' | 'auto-merge' | 'keep-both';
+export type ConflictModalChoice = 'local-wins' | 'remote-wins' | 'auto-merge' | 'keep-both' | 'manual-merge';
+
+export interface ConflictModalOutcome {
+	choice: ConflictModalChoice;
+	/** Final text picked line by line; present when choice is 'manual-merge'. */
+	mergedText?: string;
+}
 
 interface ConflictModalOptions {
 	filePath: string;
@@ -52,18 +59,18 @@ function renderPreLines(pre: HTMLElement, content: string, changedIndexes: Set<n
 }
 
 export class ConflictModal extends Modal {
-	private resolveChoice: (choice: ConflictModalChoice | null) => void;
+	private resolveChoice: (outcome: ConflictModalOutcome | null) => void;
 
 	constructor(
 		app: App,
 		private readonly options: ConflictModalOptions,
-		resolveChoice: (choice: ConflictModalChoice | null) => void
+		resolveChoice: (outcome: ConflictModalOutcome | null) => void
 	) {
 		super(app);
 		this.resolveChoice = resolveChoice;
 	}
 
-	static choose(app: App, options: ConflictModalOptions): Promise<ConflictModalChoice | null> {
+	static choose(app: App, options: ConflictModalOptions): Promise<ConflictModalOutcome | null> {
 		return new Promise(resolve => {
 			const modal = new ConflictModal(app, options, resolve);
 			modal.open();
@@ -112,6 +119,28 @@ export class ConflictModal extends Modal {
 		this.addChoiceButton(buttonRow, 'Keep remote', 'remote-wins');
 		this.addChoiceButton(buttonRow, 'Auto-merge', 'auto-merge');
 		this.addChoiceButton(buttonRow, 'Keep both', 'keep-both');
+
+		const diffButton = buttonRow.createEl('button', { text: 'Review diff and pick lines' });
+		diffButton.addEventListener('click', () => {
+			void this.openLineMerge();
+		});
+	}
+
+	private async openLineMerge(): Promise<void> {
+		const { filePath, localContent, remoteContent, localDeviceName, remoteDeviceName } = this.options;
+		const mergedText = await DiffMergeModal.merge(this.app, {
+			filePath,
+			localText: localContent,
+			remoteText: remoteContent,
+			localLabel: `Local (${localDeviceName})`,
+			remoteLabel: `Remote (${remoteDeviceName})`,
+		});
+		if (mergedText === null) {
+			return;
+		}
+		this.resolveChoice({ choice: 'manual-merge', mergedText });
+		this.resolveChoice = () => {};
+		this.close();
 	}
 
 	private addChoiceButton(container: HTMLElement, text: string, choice: ConflictModalChoice): void {
@@ -121,7 +150,7 @@ export class ConflictModal extends Modal {
 			button.addClass('mod-cta');
 		}
 		button.addEventListener('click', () => {
-			this.resolveChoice(choice);
+			this.resolveChoice({ choice });
 			this.resolveChoice = () => {};
 			this.close();
 		});

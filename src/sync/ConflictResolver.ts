@@ -4,6 +4,7 @@ import type GDriveSyncPlugin from '../main';
 import type { DriveClient } from '../gdrive/DriveClient';
 import { computeContentHash } from '../utils/checksums';
 import { ConflictModal, type ConflictModalChoice } from '../ui/ConflictModal';
+import { isEncryptedNotePath, versionedCopyPath } from './conflictFiles';
 import { MergeEngine } from './MergeEngine';
 import { SnapshotManager } from './SnapshotManager';
 
@@ -42,25 +43,6 @@ function isJsonConfigPath(path: string, configDir: string): boolean {
 	return normalizedPath.startsWith(`${normalizedConfigDir}/`) && normalizedPath.toLowerCase().endsWith('.json');
 }
 
-function dateStampForConflictFile(ts: number): string {
-	const date = new Date(ts);
-	const yyyy = String(date.getFullYear());
-	const mm = String(date.getMonth() + 1).padStart(2, '0');
-	const dd = String(date.getDate()).padStart(2, '0');
-	const hh = String(date.getHours()).padStart(2, '0');
-	const mi = String(date.getMinutes()).padStart(2, '0');
-	const ss = String(date.getSeconds()).padStart(2, '0');
-	return `${yyyy}${mm}${dd}-${hh}${mi}${ss}`;
-}
-
-function conflictFilePath(path: string, timestamp: number): string {
-	const normalizedPath = normalizePath(path);
-	const dotIndex = normalizedPath.lastIndexOf('.');
-	const stem = dotIndex >= 0 ? normalizedPath.slice(0, dotIndex) : normalizedPath;
-	const ext = dotIndex >= 0 ? normalizedPath.slice(dotIndex) : '';
-	return normalizePath(`${stem}.sync-conflict-${dateStampForConflictFile(timestamp)}${ext}`);
-}
-
 function preMergeSnapshotPath(path: string, side: 'local' | 'remote'): string {
 	const normalizedPath = normalizePath(path);
 	const dotIndex = normalizedPath.lastIndexOf('.');
@@ -68,10 +50,7 @@ function preMergeSnapshotPath(path: string, side: 'local' | 'remote'): string {
 	return normalizePath(`${stem}.pre-merge-${side}.md`);
 }
 
-function toModalChoice(choice: ConflictModalChoice): ConflictResolution {
-	if (choice === 'keep-both') {
-		return 'keep-both';
-	}
+function toModalChoice(choice: Exclude<ConflictModalChoice, 'manual-merge'>): ConflictResolution {
 	return choice;
 }
 
@@ -106,6 +85,11 @@ export class ConflictResolver {
 				syncedHash: remoteHash,
 				wroteLocalFile: false,
 			};
+		}
+
+		// Encrypted notes are opaque: never merge, never pick a winner. Keep both complete versions.
+		if (isEncryptedNotePath(normalizedPath)) {
+			return this.applyKeepBoth(normalizedPath, params, localHash, remoteHash, 'keep-both');
 		}
 
 		const isMarkdown = isMarkdownPath(normalizedPath);
@@ -176,11 +160,12 @@ export class ConflictResolver {
 					localDeviceName: this.plugin.settings.deviceId,
 					remoteDeviceName: 'Google Drive',
 				});
-				if (choice) {
-					strategy = toModalChoice(choice);
-				} else {
-					strategy = 'keep-both';
+				if (choice?.choice === 'manual-merge' && choice.mergedText !== undefined) {
+					return this.applyManualMerge(path, params, choice.mergedText);
 				}
+				strategy = choice && choice.choice !== 'manual-merge'
+					? toModalChoice(choice.choice)
+					: 'keep-both';
 			} else {
 				strategy = 'keep-both';
 			}
@@ -240,7 +225,7 @@ export class ConflictResolver {
 		remoteHash: string,
 		strategy: ConflictResolution
 	): Promise<ResolveConflictResult> {
-		const createdConflictPath = conflictFilePath(path, Date.now());
+		const createdConflictPath = await this.uniqueVersionedCopyPath(path, maybeTime(params.remoteFile.modifiedTime));
 		await this.plugin.app.vault.adapter.writeBinary(createdConflictPath, params.remoteContent);
 		await this.updateRemote(path, params, params.localContent);
 
@@ -250,15 +235,48 @@ export class ConflictResolver {
 		}
 
 		const detail = strategy === 'conflict-file'
-			? 'Conflict file created and local version kept.'
-			: 'Both versions kept using a conflict file.';
-		this.logActivity('conflict', path, `${detail} Local=${localHash.slice(0, 8)} Remote=${remoteHash.slice(0, 8)}.`);
+			? 'Local version kept; remote version saved as a dated copy.'
+			: 'Both versions kept; remote version saved as a dated copy.';
+		this.logActivity(
+			'conflict',
+			path,
+			`${detail} Copy: ${createdConflictPath}. Local=${localHash.slice(0, 8)} Remote=${remoteHash.slice(0, 8)}.`
+		);
 		return {
 			handled: true,
 			syncedContent: params.localContent,
 			syncedHash: localHash,
 			wroteLocalFile: false,
 			createdConflictFilePath: createdConflictPath,
+		};
+	}
+
+	/** The remote version is saved next to the file with its modification date, e.g. 'note (remote 2026-08-20 13-27-06).md'. */
+	private async uniqueVersionedCopyPath(path: string, remoteModified: number): Promise<string> {
+		let candidate = versionedCopyPath(path, remoteModified, 'remote');
+		for (let attempt = 1; await this.plugin.app.vault.adapter.exists(candidate); attempt += 1) {
+			candidate = versionedCopyPath(path, remoteModified, 'remote', attempt);
+		}
+		return candidate;
+	}
+
+	private async applyManualMerge(
+		path: string,
+		params: ResolveConflictParams,
+		mergedText: string
+	): Promise<ResolveConflictResult> {
+		const mergedContent = textEncoder.encode(mergedText).buffer;
+		await this.plugin.app.vault.adapter.writeBinary(path, mergedContent);
+		await this.updateRemote(path, params, mergedContent);
+		await this.snapshotManager.saveSnapshot(path, mergedText);
+		await this.cleanupPreMergeSnapshots(path);
+		const mergedHash = await computeContentHash(mergedContent);
+		this.logActivity('merged', path, 'Merged manually (lines picked in diff view).');
+		return {
+			handled: true,
+			syncedContent: mergedContent,
+			syncedHash: mergedHash,
+			wroteLocalFile: true,
 		};
 	}
 

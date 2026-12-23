@@ -57,6 +57,17 @@ const COMMUNITY_PLUGIN_SYNC_FILES = new Set([
 	'main.js',
 ]);
 
+// Device-local state of this plugin: OAuth tokens, client secret, sync database and log.
+// Syncing it would upload credentials to Drive and overwrite another device's authorization.
+const OWN_PLUGIN_ID = 'gdrive-sync';
+const OWN_PLUGIN_STATE_FILES = new Set(['data.json', 'sync-db.json', 'sync-db.backup.json', 'activity-log.json']);
+
+function isOwnPluginStatePath(lowerPath: string, configDirLower: string): boolean {
+	const prefix = `${configDirLower}/plugins/${OWN_PLUGIN_ID}/`;
+	if (!lowerPath.startsWith(prefix)) return false;
+	return OWN_PLUGIN_STATE_FILES.has(lowerPath.slice(prefix.length));
+}
+
 export function emptyUserAdjustableSkipCounts(): UserAdjustableSkipCounts {
 	return {
 		selectiveSyncDisabled: 0,
@@ -173,6 +184,7 @@ export function isHardExcluded(path: string, configDir: string): boolean {
 	if (lower === `${configDirLower}/workspace.json`) return true;
 	if (lower === `${configDirLower}/workspace-mobile.json`) return true;
 	if (lower.includes('/plugins/') && lower.includes('/snapshots/')) return true;
+	if (isOwnPluginStatePath(lower, configDirLower)) return true;
 
 	const segments = normalized.split('/');
 	const configDirSegments = normalizedConfigDir.split('/');

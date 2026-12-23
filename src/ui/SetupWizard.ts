@@ -7,9 +7,11 @@ import { isExcluded } from '../sync/exclusions';
 import { canonicalPathForGeneratedVariant } from '../sync/generatedArtifacts';
 import { ProgressModal } from './ProgressModal';
 import { ConfirmModal } from './ConfirmModal';
+import { DiffMergeModal } from './DiffMergeModal';
+import { isEncryptedNotePath, versionedCopyPath } from '../sync/conflictFiles';
 
 type WizardStep = 'authenticate' | 'folder' | 'initial-state' | 'conflict-review' | 'confirm' | 'done';
-type InitialConflictAction = 'keep-local' | 'keep-remote' | 'merge-markers';
+type InitialConflictAction = 'keep-local' | 'keep-remote' | 'merge-markers' | 'keep-both' | 'custom-merge';
 
 interface LocalScanFile {
 	path: string;
@@ -32,6 +34,8 @@ interface InitialConflictItem {
 	local: LocalScanFile;
 	remote: RemoteScanFile;
 	action: InitialConflictAction;
+	/** Result of the line-by-line merge; used when action is 'custom-merge'. */
+	mergedText?: string;
 }
 
 interface InitialSyncPlan {
@@ -91,8 +95,9 @@ function parseRemoteModifiedTime(value: string): number {
 	return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function defaultConflictAction(): InitialConflictAction {
-	return 'merge-markers';
+function isJsonLikePath(path: string): boolean {
+	const lower = normalizePath(path).toLowerCase();
+	return lower.endsWith('.json') || lower.endsWith('.canvas');
 }
 
 /**
@@ -625,15 +630,34 @@ export class SetupWizard extends Modal {
 				row.insertCell().setText(`${formatBytes(conflict.local.size)} • ${formatTime(conflict.local.modified)}`);
 				row.insertCell().setText(`${formatBytes(conflict.remote.size)} • ${formatTime(conflict.remote.modified)}`);
 				const actionCell = row.insertCell();
+				const actions = actionCell.createDiv({ cls: 'gdrive-sync-conflict-actions' });
 
-				const select = actionCell.createEl('select');
+				const select = actions.createEl('select');
 				select.createEl('option', { value: 'keep-local', text: 'Keep local' });
 				select.createEl('option', { value: 'keep-remote', text: 'Keep remote' });
-				select.createEl('option', { value: 'merge-markers', text: 'Merge with conflict markers' });
+				select.createEl('option', { value: 'keep-both', text: 'Keep both (dated copy)' });
+				if (this.supportsMarkerMerge(conflict.path, conflict.remote.mimeType)) {
+					select.createEl('option', { value: 'merge-markers', text: 'Merge with conflict markers' });
+				}
+				if (conflict.mergedText !== undefined) {
+					select.createEl('option', { value: 'custom-merge', text: 'Custom merge (from diff)' });
+				}
 				select.value = conflict.action;
 				select.addEventListener('change', () => {
 					conflict.action = select.value as InitialConflictAction;
 				});
+
+				if (isEncryptedNotePath(conflict.path)) {
+					actionCell.createDiv({
+						text: 'Encrypted file: never merged, both versions are kept.',
+						cls: 'gdrive-sync-conflict-warning',
+					});
+				} else if (this.supportsLineMerge(conflict.path, conflict.remote.mimeType)) {
+					const diffButton = actions.createEl('button', { text: 'Diff' });
+					diffButton.addEventListener('click', () => {
+						void this.openDiffForConflict(conflict, diffButton);
+					});
+				}
 			}
 		}
 
@@ -666,8 +690,11 @@ export class SetupWizard extends Modal {
 		const keepLocalCount = plan.conflicts.filter(conflict => conflict.action === 'keep-local').length;
 		const keepRemoteCount = plan.conflicts.filter(conflict => conflict.action === 'keep-remote').length;
 		const mergeCount = plan.conflicts.filter(conflict => conflict.action === 'merge-markers').length;
-		const uploadCount = plan.uploads.length + keepLocalCount + mergeCount;
-		const downloadCount = plan.downloads.length + keepRemoteCount + mergeCount;
+		const customMergeCount = plan.conflicts.filter(conflict => conflict.action === 'custom-merge').length;
+		const keepBothCount = plan.conflicts.filter(conflict => conflict.action === 'keep-both').length;
+		// Keep both: local goes up over the remote file, the remote copy is downloaded and uploaded as a dated file.
+		const uploadCount = plan.uploads.length + keepLocalCount + mergeCount + customMergeCount + keepBothCount * 2;
+		const downloadCount = plan.downloads.length + keepRemoteCount + mergeCount + keepBothCount;
 		const hasInitialChanges = uploadCount + downloadCount + plan.conflicts.length > 0;
 
 		if (hasInitialChanges) {
@@ -681,6 +708,12 @@ export class SetupWizard extends Modal {
 		if (mergeCount > 0) {
 			this.contentEl.createEl('p').setText(
 				`${mergeCount} files will include Git-style conflict markers so you can resolve them in place.`
+			);
+		}
+
+		if (keepBothCount > 0) {
+			this.contentEl.createEl('p').setText(
+				`${keepBothCount} files will keep the local version in place and get a second copy of the remote version with its modification date in the name.`
 			);
 		}
 
@@ -880,7 +913,7 @@ export class SetupWizard extends Modal {
 					path,
 					local: localFile,
 					remote: remoteFile,
-					action: defaultConflictAction(),
+					action: this.defaultConflictAction(path, remoteFile.mimeType),
 				});
 			}
 
@@ -958,7 +991,23 @@ export class SetupWizard extends Modal {
 						continue;
 					}
 
-					if (conflict.action === 'merge-markers') {
+					const action = this.effectiveConflictAction(conflict);
+
+					if (action === 'keep-both') {
+						await this.applyKeepBoth(conflict, folderId);
+						completedOperations += 1;
+						progressModal?.updateProgress(completedOperations, conflict.path);
+						continue;
+					}
+
+					if (action === 'custom-merge' && conflict.mergedText !== undefined) {
+						await this.applyMergedText(conflict.path, conflict.remote, conflict.mergedText);
+						completedOperations += 1;
+						progressModal?.updateProgress(completedOperations, conflict.path);
+						continue;
+					}
+
+					if (action === 'merge-markers') {
 						await this.applyConflictWithMarkers(conflict.path, conflict.remote);
 						completedOperations += 1;
 						progressModal?.updateProgress(completedOperations, conflict.path);
@@ -1046,6 +1095,106 @@ export class SetupWizard extends Modal {
 			status: 'synced',
 		});
 		await this.saveMarkdownSnapshot(path, content);
+	}
+
+	private defaultConflictAction(path: string, mimeType?: string): InitialConflictAction {
+		// Encrypted, binary and JSON files cannot take conflict markers: keep both versions.
+		return this.supportsMarkerMerge(path, mimeType) ? 'merge-markers' : 'keep-both';
+	}
+
+	/** Action that is really executed; merging is never applied to files that cannot be merged safely. */
+	private effectiveConflictAction(conflict: InitialConflictItem): InitialConflictAction {
+		if (conflict.action === 'keep-local' || conflict.action === 'keep-remote' || conflict.action === 'keep-both') {
+			return conflict.action;
+		}
+		if (isEncryptedNotePath(conflict.path)) {
+			return 'keep-both';
+		}
+		if (conflict.action === 'merge-markers' && !this.supportsMarkerMerge(conflict.path, conflict.remote.mimeType)) {
+			return 'keep-both';
+		}
+		if (conflict.action === 'custom-merge' && conflict.mergedText === undefined) {
+			return 'keep-both';
+		}
+		return conflict.action;
+	}
+
+	private supportsLineMerge(path: string, mimeType?: string): boolean {
+		return !isEncryptedNotePath(path) && this.isTextConflictCandidate(path, mimeType);
+	}
+
+	private supportsMarkerMerge(path: string, mimeType?: string): boolean {
+		return this.supportsLineMerge(path, mimeType) && !isJsonLikePath(path);
+	}
+
+	private async openDiffForConflict(conflict: InitialConflictItem, button: HTMLButtonElement): Promise<void> {
+		button.disabled = true;
+		try {
+			const localBytes = await this.plugin.app.vault.adapter.readBinary(conflict.path);
+			const remoteBytes = await this.plugin.driveClient.downloadFile(conflict.remote.fileId);
+			const merged = await DiffMergeModal.merge(this.app, {
+				filePath: conflict.path,
+				localText: new TextDecoder().decode(localBytes),
+				remoteText: new TextDecoder().decode(remoteBytes),
+				localLabel: `Local ${formatTime(conflict.local.modified)}`,
+				remoteLabel: `Remote ${formatTime(conflict.remote.modified)}`,
+			});
+			if (merged !== null) {
+				conflict.mergedText = merged;
+				conflict.action = 'custom-merge';
+				this.renderStep();
+			}
+		} catch (err) {
+			new Notice(`Could not open diff: ${err instanceof Error ? err.message : String(err)}`, 10000);
+		} finally {
+			button.disabled = false;
+		}
+	}
+
+	/** Local version stays in place; the remote version is saved next to it with its modification date. */
+	private async applyKeepBoth(conflict: InitialConflictItem, folderId: string): Promise<void> {
+		const { path, remote } = conflict;
+		if (!await this.plugin.app.vault.adapter.exists(path)) {
+			await this.applyRemoteFile(path, remote);
+			return;
+		}
+
+		const remoteContent = await this.plugin.driveClient.downloadFile(remote.fileId);
+		let copyPath = versionedCopyPath(path, remote.modified, 'remote');
+		for (let attempt = 1; await this.plugin.app.vault.adapter.exists(copyPath); attempt += 1) {
+			copyPath = versionedCopyPath(path, remote.modified, 'remote', attempt);
+		}
+		await this.ensureParentDirectories(copyPath);
+		await this.plugin.app.vault.adapter.writeBinary(copyPath, remoteContent);
+
+		await this.applyLocalFile(path, remote.fileId, remote.mimeType);
+		if (!this.isPathExcluded(copyPath, remoteContent.byteLength)) {
+			await this.uploadLocalFile(copyPath, folderId);
+		}
+	}
+
+	private async applyMergedText(path: string, remoteFile: RemoteScanFile, text: string): Promise<void> {
+		const mergedContent = new TextEncoder().encode(text).buffer;
+		const mergedHash = await computeContentHash(mergedContent);
+
+		await this.ensureParentDirectories(path);
+		await this.plugin.app.vault.adapter.writeBinary(path, mergedContent);
+		await this.plugin.driveClient.updateFile(
+			remoteFile.fileId,
+			mergedContent,
+			remoteFile.mimeType || this.getMimeType(path),
+			this.plugin.settings.keepRevisionsForever && path.toLowerCase().endsWith('.md')
+		);
+
+		this.plugin.syncManager.syncDb.setRecord(path, {
+			gDriveFileId: remoteFile.fileId,
+			localPath: path,
+			localHash: mergedHash,
+			remoteHash: mergedHash,
+			lastSyncedTimestamp: Date.now(),
+			status: 'synced',
+		});
+		await this.saveMarkdownSnapshot(path, mergedContent);
 	}
 
 	private async applyConflictWithMarkers(path: string, remoteFile: RemoteScanFile): Promise<void> {
