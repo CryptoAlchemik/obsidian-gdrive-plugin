@@ -1,5 +1,5 @@
 import { Notice, TFile, normalizePath } from 'obsidian';
-import { StorageQuotaError } from '../gdrive/DriveClient';
+import { DriveClientError, StorageQuotaError } from '../gdrive/DriveClient';
 import type { DriveChange, DriveClient, DriveFileWithPath } from '../gdrive/DriveClient';
 import { ChangeTracker } from '../gdrive/ChangeTracker';
 import type GDriveSyncPlugin from '../main';
@@ -414,6 +414,21 @@ class SyncCancelledError extends Error {
 }
 
 const TRANSFER_CONCURRENCY = 3;
+
+const MAX_PUSH_ENTRY_ATTEMPTS = 3;
+const TRANSIENT_ERROR_PATTERN =
+	/ERR_(NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK|CONNECTION|TIMED_OUT|ADDRESS|PROXY|TUNNEL|SSL|CERT)|network error|token refresh|status (401|408|429|5\d\d)/i;
+
+/** Network, rate-limit, server and quota problems say nothing about the file itself: keep retrying those. */
+function isTransientPushError(err: unknown): boolean {
+	if (err instanceof StorageQuotaError) {
+		return true;
+	}
+	if (err instanceof DriveClientError && err.status !== undefined) {
+		return err.status === 401 || err.status === 408 || err.status === 429 || err.status >= 500;
+	}
+	return TRANSIENT_ERROR_PATTERN.test(err instanceof Error ? err.message : String(err));
+}
 
 interface PreviewLocalHash {
 	sha: string;
@@ -1959,6 +1974,16 @@ export class SyncManager {
 					const changed = await this.pushSingleQueueEntry(entry, summary);
 					changedDb = changedDb || changed;
 				} catch (err) {
+					if (!isTransientPushError(err)) {
+						entry.retryCount += 1;
+						if (entry.retryCount >= MAX_PUSH_ENTRY_ATTEMPTS) {
+							// One file that can never be uploaded must not block the rest of the queue.
+							const message = err instanceof Error ? err.message : String(err);
+							console.error('Skipping queue entry after repeated failures', entry.path, err);
+							this.logError(entry.path, 'Skipped after ' + entry.retryCount + ' failed attempts: ' + message);
+							continue;
+						}
+					}
 					this.pendingPushQueue.unshift(entry);
 					throw err;
 				}

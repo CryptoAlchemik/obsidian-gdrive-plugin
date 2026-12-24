@@ -784,7 +784,6 @@ export class DriveClient {
 			url: sessionUri.trim(),
 			method: 'PUT',
 			headers: {
-				'Content-Length': String(content.byteLength),
 				'Content-Type': mimeType,
 			},
 			body: content,
